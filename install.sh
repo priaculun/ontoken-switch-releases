@@ -74,7 +74,7 @@ fi
 say "looking up the latest release"
 # An API error, a rate limit or a hiccup must say so, not die silently inside $().
 response="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null || true)"
-tag="$(printf '%s' "$response" | /usr/bin/grep -m1 '"tag_name"' | /usr/bin/sed -E 's/.*"tag_name": *"([^"]+)".*/\1/' || true)"
+tag="$(/usr/bin/grep -m1 '"tag_name"' <<<"$response" | /usr/bin/sed -E 's/.*"tag_name": *"([^"]+)".*/\1/' || true)"
 [[ -n "$tag" ]] || die "cannot read the latest release of $REPO; check your connection and try again"
 [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.]+)?$ ]] || die "unexpected release tag from the API: '$tag'"
 version="${tag#v}"
