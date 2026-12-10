@@ -16,17 +16,27 @@ TMP="$(mktemp -d)"
 MOUNTED=""
 STAGED=""
 OLD=""
-
-cleanup() {
-  if [[ -n "$STAGED" && -e "$STAGED" ]]; then /bin/rm -rf "$STAGED"; fi
-  if [[ -n "$MOUNTED" ]]; then /usr/bin/hdiutil detach "$MOUNTED" -quiet 2>/dev/null || true; fi
-  /bin/rm -rf "$TMP"
-}
-trap cleanup EXIT
-trap 'exit 130' INT TERM HUP
+TARGET=""
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 say() { printf '  %s\n' "$*"; }
+
+# Put a moved-aside app back when the swap did not finish (interrupt, kill, error).
+restore_previous() {
+  if [[ -n "$OLD" && -e "$OLD" && -n "$TARGET" && ! -e "$TARGET" ]]; then
+    /bin/mv "$OLD" "$TARGET" 2>/dev/null || true
+  fi
+}
+
+cleanup() {
+  restore_previous
+  if [[ -n "$STAGED" && -e "$STAGED" ]]; then /bin/rm -rf "$STAGED" 2>/dev/null || true; fi
+  if [[ -n "$MOUNTED" ]]; then /usr/bin/hdiutil detach "$MOUNTED" -quiet 2>/dev/null || true; fi
+  /bin/rm -rf "$TMP" 2>/dev/null || true
+  return 0
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
 
 [[ "$(uname -s)" == "Darwin" ]] || die "this installer is for macOS; on Linux use the .deb or .AppImage"
 case "$(uname -m)" in arm64|x86_64) ;; *) die "unsupported architecture: $(uname -m)";; esac
@@ -59,7 +69,19 @@ src="$mnt/$APP_NAME.app"
 
 dest="/Applications"
 if [[ ! -w "$dest" ]]; then dest="$HOME/Applications"; mkdir -p "$dest"; fi
-target="$dest/$APP_NAME.app"
+TARGET="$dest/$APP_NAME.app"
+old="$dest/.$APP_NAME.app.previous"
+staged="$dest/.$APP_NAME.app.incoming"
+
+# Finish what an interrupted earlier run left behind before touching anything.
+if [[ -e "$old" ]]; then
+  if [[ -e "$TARGET" ]]; then
+    /bin/rm -rf "$old" 2>/dev/null || true
+  else
+    say "restoring the installation an earlier run left aside"
+    /bin/mv "$old" "$TARGET" || die "cannot restore $TARGET; the app is at $old"
+  fi
+fi
 
 if /usr/bin/pgrep -qx "ontoken-switch"; then
   say "quitting the running app"
@@ -69,26 +91,42 @@ if /usr/bin/pgrep -qx "ontoken-switch"; then
 fi
 
 # Copy beside the target first, so a failure leaves the working app untouched.
-STAGED="$dest/.$APP_NAME.app.incoming"
+STAGED="$staged"
 /bin/rm -rf "$STAGED"
-/usr/bin/ditto "$src" "$STAGED" || die "cannot copy the app to $dest"
+/usr/bin/ditto "$src" "$STAGED" || die "cannot copy the app to $dest; nothing was changed"
 /usr/bin/xattr -dr com.apple.quarantine "$STAGED" 2>/dev/null || true
 
-if [[ -e "$target" ]]; then
-  OLD="$dest/.$APP_NAME.app.previous"
-  /bin/rm -rf "$OLD"
-  /bin/mv "$target" "$OLD" || die "cannot move the existing app aside"
-fi
-if ! /bin/mv "$STAGED" "$target"; then
-  if [[ -n "$OLD" ]]; then /bin/mv "$OLD" "$target" || true; fi
-  die "cannot install to $target; the previous installation was left in place"
-fi
-STAGED=""
-if [[ -n "$OLD" ]]; then /bin/rm -rf "$OLD"; OLD=""; fi
+/usr/bin/pgrep -qx "ontoken-switch" && die "$APP_NAME started again; quit it and run this again"
 
-/usr/bin/hdiutil detach "$mnt" -quiet || true
-MOUNTED=""
+if [[ -e "$TARGET" ]]; then
+  /bin/rm -rf "$old"
+  /bin/mv "$TARGET" "$old" || die "cannot move the existing app aside; nothing was changed"
+  OLD="$old"
+fi
 
-/usr/bin/open "$target"
-say "installed to $target"
+if /bin/mv "$STAGED" "$TARGET"; then
+  STAGED=""
+  if [[ -n "$OLD" ]]; then
+    /bin/rm -rf "$OLD" 2>/dev/null || true
+    OLD=""
+  fi
+else
+  if [[ -n "$OLD" ]]; then
+    if /bin/mv "$OLD" "$TARGET"; then
+      OLD=""
+      die "cannot install to $TARGET; the previous installation was put back"
+    fi
+    die "cannot install to $TARGET; the previous installation is at $OLD"
+  fi
+  die "cannot install to $TARGET"
+fi
+
+if /usr/bin/hdiutil detach "$mnt" -quiet; then
+  MOUNTED=""
+else
+  say "warning: could not unmount $mnt; retrying on exit"
+fi
+
+/usr/bin/open "$TARGET"
+say "installed to $TARGET"
 say "done — ON Token Switch $version is running"
