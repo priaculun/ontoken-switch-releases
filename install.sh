@@ -21,6 +21,17 @@ TARGET=""
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 say() { printf '  %s\n' "$*"; }
 
+unmount() {
+  if [[ -n "$MOUNTED" ]]; then
+    if /usr/bin/hdiutil detach "$MOUNTED" -quiet 2>/dev/null; then
+      MOUNTED=""
+      return 0
+    fi
+    return 1
+  fi
+  return 0
+}
+
 # Put a moved-aside app back when the swap did not finish (interrupt, kill, error).
 restore_previous() {
   if [[ -n "$OLD" && -e "$OLD" && -n "$TARGET" && ! -e "$TARGET" ]]; then
@@ -31,7 +42,9 @@ restore_previous() {
 cleanup() {
   restore_previous
   if [[ -n "$STAGED" && -e "$STAGED" ]]; then /bin/rm -rf "$STAGED" 2>/dev/null || true; fi
-  if [[ -n "$MOUNTED" ]]; then /usr/bin/hdiutil detach "$MOUNTED" -quiet 2>/dev/null || true; fi
+  if ! unmount; then
+    printf '  warning: %s is still mounted; eject it in Finder\n' "$MOUNTED" >&2
+  fi
   /bin/rm -rf "$TMP" 2>/dev/null || true
   return 0
 }
@@ -40,6 +53,23 @@ trap 'exit 130' INT TERM HUP
 
 [[ "$(uname -s)" == "Darwin" ]] || die "this installer is for macOS; on Linux use the .deb or .AppImage"
 case "$(uname -m)" in arm64|x86_64) ;; *) die "unsupported architecture: $(uname -m)";; esac
+
+dest="/Applications"
+if [[ ! -w "$dest" ]]; then dest="$HOME/Applications"; mkdir -p "$dest"; fi
+TARGET="$dest/$APP_NAME.app"
+old="$dest/.$APP_NAME.app.previous"
+staged="$dest/.$APP_NAME.app.incoming"
+
+# Finish what an interrupted earlier run left behind, before any network or mount:
+# that run may have been killed with the app sitting only at the hidden path.
+if [[ -e "$old" ]]; then
+  if [[ -e "$TARGET" ]]; then
+    /bin/rm -rf "$old" 2>/dev/null || true
+  else
+    say "restoring the installation an earlier run left aside"
+    /bin/mv "$old" "$TARGET" || die "cannot restore $TARGET; the app is at $old"
+  fi
+fi
 
 say "looking up the latest release"
 tag="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" \
@@ -67,22 +97,6 @@ MOUNTED="$mnt"
 src="$mnt/$APP_NAME.app"
 [[ -d "$src" ]] || die "$APP_NAME.app is not inside $dmg"
 
-dest="/Applications"
-if [[ ! -w "$dest" ]]; then dest="$HOME/Applications"; mkdir -p "$dest"; fi
-TARGET="$dest/$APP_NAME.app"
-old="$dest/.$APP_NAME.app.previous"
-staged="$dest/.$APP_NAME.app.incoming"
-
-# Finish what an interrupted earlier run left behind before touching anything.
-if [[ -e "$old" ]]; then
-  if [[ -e "$TARGET" ]]; then
-    /bin/rm -rf "$old" 2>/dev/null || true
-  else
-    say "restoring the installation an earlier run left aside"
-    /bin/mv "$old" "$TARGET" || die "cannot restore $TARGET; the app is at $old"
-  fi
-fi
-
 if /usr/bin/pgrep -qx "ontoken-switch"; then
   say "quitting the running app"
   /usr/bin/osascript -e "tell application \"$APP_NAME\" to quit" >/dev/null 2>&1 || true
@@ -100,8 +114,8 @@ STAGED="$staged"
 
 if [[ -e "$TARGET" ]]; then
   /bin/rm -rf "$old"
-  /bin/mv "$TARGET" "$old" || die "cannot move the existing app aside; nothing was changed"
-  OLD="$old"
+  OLD="$old"                       # set before the move, so the trap can restore it
+  /bin/mv "$TARGET" "$OLD" || { OLD=""; die "cannot move the existing app aside; nothing was changed"; }
 fi
 
 if /bin/mv "$STAGED" "$TARGET"; then
@@ -121,10 +135,10 @@ else
   die "cannot install to $TARGET"
 fi
 
-if /usr/bin/hdiutil detach "$mnt" -quiet; then
-  MOUNTED=""
-else
-  say "warning: could not unmount $mnt; retrying on exit"
+for _ in 1 2 3; do unmount && break; sleep 1; done
+if [[ -n "$MOUNTED" ]]; then
+  /usr/bin/open "$TARGET"
+  die "the app is installed at $TARGET, but $MOUNTED could not be unmounted; eject it in Finder"
 fi
 
 /usr/bin/open "$TARGET"
