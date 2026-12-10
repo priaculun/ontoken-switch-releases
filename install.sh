@@ -6,13 +6,24 @@
 # Why this exists: a browser download is quarantined by macOS, so the first launch
 # needs System Settings -> Privacy & Security -> Open Anyway. curl does not set the
 # quarantine attribute, so an app installed this way opens with no dialog at all.
-# It verifies the download against the release's SHA256SUMS before installing.
+# The download is verified against the release's SHA256SUMS before anything is
+# replaced, and the previous installation is kept until the new one is in place.
 set -euo pipefail
 
 REPO="priaculun/ontoken-switch-releases"
 APP_NAME="ON Token Switch"
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+MOUNTED=""
+STAGED=""
+OLD=""
+
+cleanup() {
+  if [[ -n "$STAGED" && -e "$STAGED" ]]; then /bin/rm -rf "$STAGED"; fi
+  if [[ -n "$MOUNTED" ]]; then /usr/bin/hdiutil detach "$MOUNTED" -quiet 2>/dev/null || true; fi
+  /bin/rm -rf "$TMP"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 say() { printf '  %s\n' "$*"; }
@@ -24,7 +35,7 @@ say "looking up the latest release"
 tag="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" \
   | /usr/bin/grep -m1 '"tag_name"' \
   | /usr/bin/sed -E 's/.*"tag_name": *"([^"]+)".*/\1/')"
-[[ -n "$tag" ]] || die "cannot read the latest release of $REPO"
+[[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.]+)?$ ]] || die "unexpected release tag from the API: '$tag'"
 version="${tag#v}"
 dmg="ON.Token.Switch_${version}_universal.dmg"
 base="https://github.com/$REPO/releases/download/$tag"
@@ -42,29 +53,41 @@ say "checksum ok"
 mnt="$TMP/mnt"
 mkdir -p "$mnt"
 /usr/bin/hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$TMP/$dmg" >/dev/null || die "cannot mount $dmg"
+MOUNTED="$mnt"
 src="$mnt/$APP_NAME.app"
-if [[ ! -d "$src" ]]; then
-  /usr/bin/hdiutil detach "$mnt" -quiet || true
-  die "$APP_NAME.app is not inside $dmg"
-fi
+[[ -d "$src" ]] || die "$APP_NAME.app is not inside $dmg"
 
 dest="/Applications"
-[[ -w "$dest" ]] || { dest="$HOME/Applications"; mkdir -p "$dest"; }
+if [[ ! -w "$dest" ]]; then dest="$HOME/Applications"; mkdir -p "$dest"; fi
 target="$dest/$APP_NAME.app"
 
 if /usr/bin/pgrep -qx "ontoken-switch"; then
   say "quitting the running app"
   /usr/bin/osascript -e "tell application \"$APP_NAME\" to quit" >/dev/null 2>&1 || true
-  sleep 2
+  for _ in $(seq 1 20); do /usr/bin/pgrep -qx "ontoken-switch" || break; sleep 0.5; done
+  /usr/bin/pgrep -qx "ontoken-switch" && die "$APP_NAME is still running; quit it and run this again"
 fi
 
-[[ -e "$target" ]] && /bin/rm -rf "$target"
-/usr/bin/ditto "$src" "$target" || { /usr/bin/hdiutil detach "$mnt" -quiet || true; die "cannot copy the app to $dest"; }
-/usr/bin/hdiutil detach "$mnt" -quiet || true
+# Copy beside the target first, so a failure leaves the working app untouched.
+STAGED="$dest/.$APP_NAME.app.incoming"
+/bin/rm -rf "$STAGED"
+/usr/bin/ditto "$src" "$STAGED" || die "cannot copy the app to $dest"
+/usr/bin/xattr -dr com.apple.quarantine "$STAGED" 2>/dev/null || true
 
-# curl does not quarantine, but drop anything that was inherited anyway: this is
-# the whole point of the script, so the app opens with no Gatekeeper dialog.
-/usr/bin/xattr -dr com.apple.quarantine "$target" 2>/dev/null || true
+if [[ -e "$target" ]]; then
+  OLD="$dest/.$APP_NAME.app.previous"
+  /bin/rm -rf "$OLD"
+  /bin/mv "$target" "$OLD" || die "cannot move the existing app aside"
+fi
+if ! /bin/mv "$STAGED" "$target"; then
+  if [[ -n "$OLD" ]]; then /bin/mv "$OLD" "$target" || true; fi
+  die "cannot install to $target; the previous installation was left in place"
+fi
+STAGED=""
+if [[ -n "$OLD" ]]; then /bin/rm -rf "$OLD"; OLD=""; fi
+
+/usr/bin/hdiutil detach "$mnt" -quiet || true
+MOUNTED=""
 
 /usr/bin/open "$target"
 say "installed to $target"
